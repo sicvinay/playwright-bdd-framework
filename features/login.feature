@@ -36,7 +36,7 @@ Feature: Login Functionality
     Then the user should see the error message "<error_message>"
 
     Examples:
-      | password     | error_message                       |
+      | password     | error_message                      |
       | secret_sauce | Epic sadface: Username is required |
 
 
@@ -48,7 +48,7 @@ Feature: Login Functionality
     Then the user should see the error message "<error_message>"
 
     Examples:
-      | username      | error_message                       |
+      | username      | error_message                      |
       | standard_user | Epic sadface: Password is required |
 
 
