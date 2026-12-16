@@ -273,17 +273,12 @@ jobs:
               "blocks": blocks
           }
 
-          payload_file = Path("reports/junit/slack_payload.json")
-
-          with payload_file.open("w", encoding="utf-8") as file:
-              json.dump(payload, file, indent=2)
-
           print("Slack notification payload generated successfully.")
           print(json.dumps(payload, indent=2))
           PY
 
-          curl --fail-with-body \
+         curl --fail-with-body \
             -X POST \
             -H "Content-Type: application/json" \
-            --data @reports/junit/slack_payload.json \
+            --data "$(echo "$payload" | python -c 'import sys; print(sys.stdin.read())')" \
             "$SLACK_WEBHOOK_URL"
