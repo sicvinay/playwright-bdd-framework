@@ -4,22 +4,83 @@ on:
   push:
     branches:
       - main
+      - 'feature/**'
+      - 'bugfix/**'
 
   pull_request:
     branches:
       - main
 
+  # Daily at 07:00 IST (01:30 UTC); scheduled workflows run from the default branch.
+  schedule:
+    - cron: '30 1 * * *'
+
+  workflow_dispatch:
+    inputs:
+      test_suite:
+        description: 'Behave test suite to execute'
+        required: true
+        type: choice
+        default: regression
+        options:
+          - smoke
+          - sanity
+          - regression
+          - negative
+          - defect_drill
+          - all
+      browser:
+        description: 'Browser engine (all runs each browser in a separate job)'
+        required: true
+        type: choice
+        default: chromium
+        options:
+          - chromium
+          - firefox
+          - webkit
+          - all
+      target_environment:
+        description: 'Environment to test (dev/staging require a configured URL)'
+        required: true
+        type: choice
+        default: qa
+        options:
+          - qa
+          - dev
+          - staging
+
 jobs:
   ui-tests:
 
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     timeout-minutes: 30
 
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: ${{ fromJSON((github.event_name == 'schedule' || inputs.browser == 'all') && '["chromium","firefox","webkit"]' || format('["{0}"]', inputs.browser || 'chromium')) }}
+        shard: [0, 1]
+
+    concurrency:
+      group: ui-tests-${{ github.workflow }}-${{ github.event_name == 'schedule' && 'scheduled-regression' || github.ref }}-${{ matrix.browser }}-${{ matrix.shard }}
+      cancel-in-progress: false
+
     env:
-      BASE_URL: https://www.saucedemo.com
-      USERNAME: ${{ secrets.SAUCE_USERNAME }}
-      PASSWORD: ${{ secrets.SAUCE_PASSWORD }}
+      TARGET_ENV: ${{ inputs.target_environment || 'qa' }}
+      BROWSER: ${{ matrix.browser }}
+      SHARD_INDEX: ${{ matrix.shard }}
+      SHARD_COUNT: 2
+      REQUESTED_SUITE: ${{ inputs.test_suite || 'auto' }}
+      QA_BASE_URL: https://www.saucedemo.com
+      DEV_BASE_URL: ${{ vars.DEV_BASE_URL }}
+      STAGING_BASE_URL: ${{ vars.STAGING_BASE_URL }}
+      QA_USERNAME: ${{ secrets.SAUCE_USERNAME }}
+      QA_PASSWORD: ${{ secrets.SAUCE_PASSWORD }}
+      DEV_USERNAME: ${{ secrets.DEV_APP_USERNAME }}
+      DEV_PASSWORD: ${{ secrets.DEV_APP_PASSWORD }}
+      STAGING_USERNAME: ${{ secrets.STAGING_APP_USERNAME }}
+      STAGING_PASSWORD: ${{ secrets.STAGING_APP_PASSWORD }}
 
     steps:
 
@@ -36,249 +97,370 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Setup Java for Allure CLI
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install Allure CLI
+        run: npm install --global allure-commandline@2.34.1
+
       - name: Install Playwright browsers
         run: |
-          python -m playwright install --with-deps chromium
+          python -m playwright install --with-deps "$BROWSER"
+
+      - name: Resolve target environment
+        shell: bash
+        run: |
+          case "$TARGET_ENV" in
+            qa) BASE_URL="$QA_BASE_URL"; APP_USERNAME="$QA_USERNAME"; APP_PASSWORD="$QA_PASSWORD" ;;
+            dev) BASE_URL="$DEV_BASE_URL"; APP_USERNAME="$DEV_USERNAME"; APP_PASSWORD="$DEV_PASSWORD" ;;
+            staging) BASE_URL="$STAGING_BASE_URL"; APP_USERNAME="$STAGING_USERNAME"; APP_PASSWORD="$STAGING_PASSWORD" ;;
+            *) echo "Unsupported target environment: $TARGET_ENV" >&2; exit 1 ;;
+          esac
+          if [[ -z "$BASE_URL" || ! "$BASE_URL" =~ ^https?:// ]]; then
+            echo "No valid URL configured for $TARGET_ENV. Configure the corresponding repository variable." >&2
+            exit 1
+          fi
+          if [[ -z "$APP_USERNAME" || -z "$APP_PASSWORD" ]]; then
+            echo "Missing application credentials for $TARGET_ENV. Configure the corresponding Actions secrets." >&2
+            exit 1
+          fi
+          echo "::add-mask::$APP_USERNAME"
+          echo "::add-mask::$APP_PASSWORD"
+          echo "BASE_URL=$BASE_URL" >> "$GITHUB_ENV"
+          echo "APP_USERNAME=$APP_USERNAME" >> "$GITHUB_ENV"
+          echo "APP_PASSWORD=$APP_PASSWORD" >> "$GITHUB_ENV"
+          echo "Selected target: $TARGET_ENV"
+
+      - name: Select test suite
+        shell: bash
+        run: |
+          SUITE="$REQUESTED_SUITE"
+          if [[ "$GITHUB_EVENT_NAME" == "schedule" ]]; then
+            SUITE="all"
+          elif [[ "$SUITE" == "auto" ]]; then
+            if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then SUITE="smoke"; else SUITE="regression"; fi
+          fi
+          case "$SUITE" in
+            smoke|sanity|regression|negative|all|defect_drill) ;;
+            *) echo "Unsupported test suite: $SUITE" >&2; exit 1 ;;
+          esac
+          if [[ "$SUITE" == defect_drill && ( "$GITHUB_EVENT_NAME" != workflow_dispatch ||
+                "$GITHUB_REF" != refs/heads/main || "$TARGET_ENV" != qa ) ]]; then
+            echo "Defect drill requires a manual run on main in QA." >&2
+            exit 1
+          fi
+          echo "TEST_SUITE=$SUITE" >> "$GITHUB_ENV"
+          echo "Selected suite: $SUITE"
 
       - name: Run Behave tests
+        id: behave_tests
+        env:
+          JIRA_DEFECTS_ENABLED: ${{ vars.JIRA_DEFECTS_ENABLED }}
+        shell: bash
         run: |
-          mkdir -p reports/junit
-          behave --junit --junit-directory reports/junit
+          mkdir -p reports/allure-results
+          printf 'Environment=%s\nBase URL=%s\nTest suite=%s\nBrowser=%s\nShard=%s/%s\n' "$TARGET_ENV" "$BASE_URL" "$TEST_SUITE" "$BROWSER" "$SHARD_INDEX" "$SHARD_COUNT" > reports/allure-results/environment.properties
+          printf 'Target: %s\nSuite: %s\nBrowser: %s\nShard: %s/%s\nBranch: %s\nRun: %s\n' "$TARGET_ENV" "$TEST_SUITE" "$BROWSER" "$SHARD_INDEX" "$SHARD_COUNT" "$GITHUB_REF_NAME" "$GITHUB_RUN_ID" > reports/run-metadata.txt
+          mapfile -t FEATURES < <(find features -maxdepth 1 -type f -name '*.feature' | sort)
+          SELECTED=()
+          for i in "${!FEATURES[@]}"; do
+            if (( i % SHARD_COUNT == SHARD_INDEX )); then
+              SELECTED+=("${FEATURES[i]}")
+            fi
+          done
+          if (( ${#SELECTED[@]} == 0 )); then
+            echo "No feature files assigned to shard $SHARD_INDEX; nothing to execute."
+            exit 0
+          fi
+          printf 'Shard %s/%s executes: %s\\n' "$SHARD_INDEX" "$SHARD_COUNT" "${SELECTED[*]}"
+          case "$TEST_SUITE" in
+            defect_drill) TAGS=(--tags="@defect_drill") ;;
+            all) TAGS=(--tags="not @wip and not @defect_drill") ;;
+            *) TAGS=(--tags="@$TEST_SUITE and not @wip and not @defect_drill") ;;
+          esac
+          outcome=0
+          CI_ASSERTIONS_FILE=reports/ci-assertions.jsonl \
+            behave "${SELECTED[@]}" "${TAGS[@]}" -f allure_behave.formatter:AllureFormatter -o reports/allure-results -f pretty || outcome=$?
+          if [[ "$outcome" == 1 && -s reports/ci-assertions.jsonl &&
+                ( "$GITHUB_EVENT_NAME" == schedule || "$TEST_SUITE" == defect_drill ) && "${JIRA_DEFECTS_ENABLED:-}" == true ]]; then
+            confirmation=0
+            CI_ASSERTIONS_FILE=reports/ci-confirmed-assertions.jsonl behave "${SELECTED[@]}" "${TAGS[@]}" || confirmation=$?
+            case "$confirmation" in
+              0) echo "retry=passed" >> "$GITHUB_OUTPUT" ;;
+              1) echo "retry=failed" >> "$GITHUB_OUTPUT" ;;
+              *) echo "retry=error" >> "$GITHUB_OUTPUT" ;;
+            esac
+            if [[ "$confirmation" != 1 ]]; then
+              rm -f reports/ci-confirmed-assertions.jsonl
+            fi
+          fi
+          exit "$outcome"
 
-      - name: Generate test summary
+      - name: Generate Allure HTML report
         if: ${{ always() }}
+        shell: bash
         run: |
-          python utils/ci_summary.py > reports/junit/summary.json
+          if [[ -d reports/allure-results ]] && compgen -G 'reports/allure-results/*-result.json' > /dev/null; then
+            allure generate reports/allure-results --clean -o reports/allure-report
+          else
+            echo "No Allure scenario results available; skipping HTML generation."
+          fi
+
+      - name: Add execution summary
+        if: ${{ always() }}
+        shell: bash
+        env:
+          TEST_OUTCOME: ${{ steps.behave_tests.outcome }}
+        run: |
+          {
+            echo '## UI automation execution'
+            echo "- Environment: ${TARGET_ENV:-not resolved}"
+            echo "- Suite: ${TEST_SUITE:-not selected}"
+            echo "- Browser: ${BROWSER:-not selected}"
+            echo "- Shard: ${SHARD_INDEX:-unknown}/${SHARD_COUNT:-unknown}"
+            echo "- Behave outcome: ${TEST_OUTCOME}"
+            echo '- Artifacts: screenshots, videos, traces, logs, Allure results and HTML report (when generated)'
+            echo '- Retention: 14 days'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload test artifacts
         if: ${{ !cancelled() }}
+        id: upload_evidence
         uses: actions/upload-artifact@v4
         with:
-          name: ui-automation-test-results
+          name: ui-automation-test-results-${{ matrix.browser }}-shard-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
           path: reports/
           retention-days: 14
           if-no-files-found: warn
 
-      - name: Send Slack notification
-        if: ${{ always() }}
+
+      - name: Collect Jira-safe result manifest
+        if: ${{ !cancelled() }}
+        continue-on-error: true
         env:
-          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
-          STATUS: ${{ job.status }}
-          REPOSITORY: ${{ github.repository }}
-          BRANCH: ${{ github.head_ref || github.ref_name }}
-          WORKFLOW: ${{ github.workflow }}
-          RUN_NUMBER: ${{ github.run_number }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          TRIGGER: ${{ github.event_name }}
-          ACTOR: ${{ github.actor }}
-          COMMIT_SHA: ${{ github.sha }}
-          PYTHON_VERSION: '3.13'
-          BROWSER: 'Chromium'
-          OPERATING_SYSTEM: 'Ubuntu'
+          TEST_OUTCOME: ${{ steps.behave_tests.outcome }}
+          EVIDENCE_URL: ${{ steps.upload_evidence.outputs.artifact-url }}
+          RETRY_OUTCOME: ${{ steps.behave_tests.outputs.retry || 'not run' }}
+        run: python scripts/jira_regression.py collect
+
+      - name: Upload Jira result manifest
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: jira-result-${{ matrix.browser }}-shard-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
+          path: jira-result.json
+          retention-days: 14
+
+  allure-combined:
+    needs: ui-tests
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      artifact_url: ${{ steps.upload.outputs.artifact-url }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ui-automation-test-results-*-attempt-${{ github.run_attempt }}
+          path: job-artifacts
+
+      - name: Combine raw Allure results and job evidence
+        id: combine
         run: |
-          python - <<'PY'
-          import json
-          import os
-          from pathlib import Path
+          python scripts/merge_allure.py
+          if compgen -G 'consolidated/allure-results/*-result.json' > /dev/null; then
+            echo "has_results=true" >> "$GITHUB_OUTPUT"
+          fi
 
-          summary_file = Path("reports/junit/summary.json")
+      - uses: actions/setup-java@v4
+        if: steps.combine.outputs.has_results == 'true'
+        with:
+          distribution: temurin
+          java-version: '21'
 
-          if summary_file.exists():
-              with summary_file.open(encoding="utf-8") as file:
-                  summary = json.load(file)
-          else:
-              summary = {
-                  "total": 0,
-                  "passed": 0,
-                  "failed": 0,
-                  "skipped": 0,
-                  "duration": "N/A",
-                  "failed_scenarios": []
-              }
+      - name: Generate consolidated Allure report
+        if: steps.combine.outputs.has_results == 'true'
+        run: |
+          npm install --global allure-commandline@2.34.1
+          allure generate consolidated/allure-results --clean --single-file -o consolidated/allure-report
 
-          status = os.environ["STATUS"]
+      - name: Upload full run evidence
+        id: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: consolidated-allure-attempt-${{ github.run_attempt }}
+          path: consolidated/
+          retention-days: 14
 
-          if status == "success":
-              emoji = "🟢"
-              title = "UI Automation — PASSED"
-          else:
-              emoji = "🔴"
-              title = "UI Automation — FAILED"
+  jira-report:
+    needs: [ui-tests, allure-pages, allure-combined]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.JIRA_REPORTING_ENABLED == 'true' }}
+    outputs:
+      bugs: ${{ steps.publish.outputs.bugs }}
+      owners: ${{ steps.publish.outputs.owners }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    concurrency:
+      group: jira-regression-writer
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
-          failed_scenarios = summary.get("failed_scenarios", [])
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: jira-result-*-attempt-${{ github.run_attempt }}
+          path: jira-results
 
-          blocks = [
-              {
-                  "type": "header",
-                  "text": {
-                      "type": "plain_text",
-                      "text": f"{emoji} {title}"
-                  }
-              },
-              {
-                  "type": "section",
-                  "text": {
-                      "type": "mrkdwn",
-                      "text": "*Test Execution Summary*"
-                  }
-              },
-              {
-                  "type": "section",
-                  "fields": [
-                      {
-                          "type": "mrkdwn",
-                          "text": f"*Total Scenarios*\n{summary['total']}"
-                      },
-                      {
-                          "type": "mrkdwn",
-                          "text": f"*Passed*\n{summary['passed']}"
-                      },
-                      {
-                          "type": "mrkdwn",
-                          "text": f"*Failed*\n{summary['failed']}"
-                      },
-                      {
-                          "type": "mrkdwn",
-                          "text": f"*Skipped*\n{summary['skipped']}"
-                      },
-                      {
-                          "type": "mrkdwn",
-                          "text": f"*Duration*\n{summary['duration']}"
-                      }
-                  ]
-              },
-              {
-                  "type": "divider"
-              }
-          ]
+      - name: Publish results to Jira
+        id: publish
+        env:
+          JIRA_EMAIL: ${{ secrets.JIRA_CI_EMAIL }}
+          JIRA_TOKEN: ${{ secrets.JIRA_CI_TOKEN }}
+          JIRA_CLOUD_ID: ${{ vars.JIRA_CLOUD_ID }}
+          JIRA_RESULTS_ISSUE: ${{ inputs.test_suite == 'defect_drill' && 'SCRUM-59' || vars.JIRA_RESULTS_ISSUE }}
+          JIRA_DEFECTS_ENABLED: ${{ vars.JIRA_DEFECTS_ENABLED }}
+          ALLURE_REPORT_URL: ${{ needs.allure-pages.outputs.report_url }}
+          FULL_ALLURE_URL: ${{ needs.allure-combined.outputs.artifact_url }}
+          JIRA_DEFECT_DRILL: ${{ inputs.test_suite == 'defect_drill' }}
+          MATRIX_RESULT: ${{ needs.ui-tests.result }}
+          EXPECTED_SHARDS: ${{ (github.event_name == 'schedule' || inputs.browser == 'all') && '6' || '2' }}
+          TARGET_ENV: ${{ inputs.target_environment || 'qa' }}
+        run: python scripts/jira_regression.py publish
 
-          if failed_scenarios:
-              failed_text = "*Failed Scenarios*\n"
+  slack-summary:
+    needs: [ui-tests, jira-report, allure-pages, allure-combined]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
-              for scenario in failed_scenarios[:5]:
-                  failed_text += f"❌ {scenario}\n"
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: jira-result-*-attempt-${{ github.run_attempt }}
+          path: jira-results
 
-              if len(failed_scenarios) > 5:
-                  remaining = len(failed_scenarios) - 5
-                  failed_text += f"_...and {remaining} more_"
+      - name: Read GitHub Actions job results
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" > ci-run.json || rm -f ci-run.json
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" > ci-jobs.json || rm -f ci-jobs.json
 
-              blocks.append(
-                  {
-                      "type": "section",
-                      "text": {
-                          "type": "mrkdwn",
-                          "text": failed_text
-                      }
-                  }
-              )
+      - name: Publish Slack run summary
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_SUITE: ${{ inputs.test_suite }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          MATRIX_RESULT: ${{ needs.ui-tests.result }}
+          JIRA_RESULT: ${{ needs.jira-report.result }}
+          ALLURE_REPORT_URL: ${{ needs.allure-pages.outputs.report_url }}
+          FULL_ALLURE_URL: ${{ needs.allure-combined.outputs.artifact_url }}
+          JIRA_BUGS: ${{ needs.jira-report.outputs.bugs }}
+          JIRA_OWNERS: ${{ needs.jira-report.outputs.owners }}
+          JIRA_RESULTS_ISSUE: ${{ vars.JIRA_RESULTS_ISSUE }}
+          JIRA_SITE_URL: ${{ vars.JIRA_SITE_URL }}
+          EXPECTED_SHARDS: ${{ (github.event_name == 'schedule' || inputs.browser == 'all') && '6' || '2' }}
+          TARGET_ENV: ${{ inputs.target_environment || 'qa' }}
+        run: python scripts/slack_ci_summary.py
 
-              blocks.append(
-                  {
-                      "type": "divider"
-                  }
-              )
+  allure-pages:
+    needs: ui-tests
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && vars.PUBLIC_ALLURE_ENABLED == 'true' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.target_environment == 'qa')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: allure-pages-publication
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: write
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.verify.outputs.report_url }}
+    outputs:
+      report_url: ${{ steps.verify.outputs.report_url }}
+    steps:
+      - uses: actions/checkout@v6
 
-          blocks.extend(
-              [
-                  {
-                      "type": "section",
-                      "text": {
-                          "type": "mrkdwn",
-                          "text": "*Environment*"
-                      }
-                  },
-                  {
-                      "type": "section",
-                      "fields": [
-                          {
-                              "type": "mrkdwn",
-                              "text": f"*Repository*\n`{os.environ['REPOSITORY']}`"
-                          },
-                          {
-                              "type": "mrkdwn",
-                              "text": f"*Branch*\n`{os.environ['BRANCH']}`"
-                          },
-                          {
-                              "type": "mrkdwn",
-                              "text": f"*Browser*\n{os.environ['BROWSER']}"
-                          },
-                          {
-                              "type": "mrkdwn",
-                              "text": f"*Python*\n{os.environ['PYTHON_VERSION']}"
-                          },
-                          {
-                              "type": "mrkdwn",
-                              "text": f"*OS*\n{os.environ['OPERATING_SYSTEM']}"
-                          }
-                      ]
-                  },
-                  {
-                      "type": "divider"
-                  },
-                  {
-                      "type": "section",
-                      "text": {
-                          "type": "mrkdwn",
-                          "text": "*Pipeline*"
-                      }
-                  },
-                  {
-                      "type": "section",
-                      "fields": [
-                          {
-                              "type": "mrkdwn",
-                              "text": f"*Workflow*\n`{os.environ['WORKFLOW']}`"
-                          },
-                          {
-                              "type": "mrkdwn",
-                              "text": f"*Run*\n#{os.environ['RUN_NUMBER']}"
-                          },
-                          {
-                              "type": "mrkdwn",
-                              "text": f"*Trigger*\n`{os.environ['TRIGGER']}`"
-                          },
-                          {
-                              "type": "mrkdwn",
-                              "text": f"*Actor*\n`{os.environ['ACTOR']}`"
-                          }
-                      ]
-                  },
-                  {
-                      "type": "context",
-                      "elements": [
-                          {
-                              "type": "mrkdwn",
-                              "text": f"Commit: `{os.environ['COMMIT_SHA'][:7]}`"
-                          }
-                      ]
-                  },
-                  {
-                      "type": "actions",
-                      "elements": [
-                          {
-                              "type": "button",
-                              "text": {
-                                  "type": "plain_text",
-                                  "text": "View Run & Artifacts"
-                              },
-                              "url": os.environ["RUN_URL"]
-                          }
-                      ]
-                  }
-              ]
-          )
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: jira-result-*-attempt-${{ github.run_attempt }}
+          path: jira-results
 
-          payload = {
-              "text": f"{emoji} {title}",
-              "blocks": blocks
-          }
+      - name: Prepare public Allure inputs
+        env:
+          EXPECTED_SHARDS: ${{ (github.event_name == 'schedule' || inputs.browser == 'all') && '6' || '2' }}
+        run: python scripts/public_allure.py
 
-          print("Slack notification payload generated successfully.")
-          print(json.dumps(payload, indent=2))
-          PY
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
 
-         curl --fail-with-body \
-            -X POST \
-            -H "Content-Type: application/json" \
-            --data "$(echo "$payload" | python -c 'import sys; print(sys.stdin.read())')" \
-            "$SLACK_WEBHOOK_URL"
+      - name: Generate and store run report
+        run: |
+          set -euo pipefail
+          npm install --global allure-commandline@2.34.1
+          ref=refs/heads/allure-pages-history
+          existing=$(git ls-remote origin "$ref")
+          if [[ -n "$existing" ]]; then
+            git fetch origin "$ref"
+            git worktree add --detach archive FETCH_HEAD
+          else
+            git worktree add --detach archive HEAD
+            git -C archive switch --orphan allure-pages-history
+          fi
+          target="archive/site/runs/$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT"
+          allure generate public-allure-results --clean --output "$target"
+          test -s "$target/index.html"
+          mkdir -p archive/site
+          printf '<!doctype html><title>QA Allure reports</title><p><a href="runs/%s/%s/">Open the most recently published report</a></p>\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > archive/site/index.html
+          git -C archive config user.name 'github-actions[bot]'
+          git -C archive config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git -C archive add site
+          if ! git -C archive diff --cached --quiet; then
+            git -C archive commit -m "Publish QA Allure report for run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT"
+          fi
+          git -C archive push origin "HEAD:$ref"
+
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: archive/site
+
+      - uses: actions/deploy-pages@v4
+        id: deploy
+
+      - name: Verify the hosted report
+        id: verify
+        env:
+          PAGES_URL: ${{ steps.deploy.outputs.page_url }}
+        run: |
+          report_url="${PAGES_URL%/}/runs/$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/"
+          curl --fail --silent --show-error --retry 5 --retry-all-errors --max-time 15 --output /dev/null "$report_url"
+          echo "report_url=$report_url" >> "$GITHUB_OUTPUT"
+

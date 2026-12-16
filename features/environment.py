@@ -1,102 +1,98 @@
-from config.config import (
-    DEFAULT_TIMEOUT_MS,
-    PAGE_LOAD_TIMEOUT_MS
-)
+import json
+import os
+from pathlib import Path
+import re
+from uuid import uuid4
 
+import allure
+from allure_commons.types import AttachmentType
+
+from config.config import DEFAULT_TIMEOUT_MS, PAGE_LOAD_TIMEOUT_MS
 from utils.browser_manager import BrowserManager
 from utils.logger import get_logger
 from utils.screenshot import capture_screenshot
-
 
 logger = get_logger()
 
 
 def before_scenario(context, scenario):
-
-    logger.info(
-        f"Starting Scenario: {scenario.name}"
-    )
-
+    logger.info("Starting Scenario: %s", scenario.name)
     (
         context.playwright,
         context.browser,
         context.browser_context,
-        context.page
+        context.page,
     ) = BrowserManager.launch_browser()
-
-    # Set default timeout for Playwright actions
-    context.page.set_default_timeout(
-        DEFAULT_TIMEOUT_MS
-    )
-
-    # Set default timeout for page navigation
-    context.page.set_default_navigation_timeout(
-        PAGE_LOAD_TIMEOUT_MS
-    )
-
-    logger.info(
-        f"Default timeout configured: "
-        f"{DEFAULT_TIMEOUT_MS} ms"
-    )
-
-    logger.info(
-        f"Page load timeout configured: "
-        f"{PAGE_LOAD_TIMEOUT_MS} ms"
-    )
-
-    logger.info(
-        "Browser launched successfully"
-    )
+    context.page.set_default_timeout(DEFAULT_TIMEOUT_MS)
+    context.page.set_default_navigation_timeout(PAGE_LOAD_TIMEOUT_MS)
 
 
 def after_scenario(context, scenario):
+    safe_name = re.sub(r"[^a-zA-Z0-9_.-]+", "_", scenario.name).strip("_") or "scenario"
+    unique_id = uuid4().hex[:12]
+    trace_dir = Path("reports/traces")
+    trace_dir.mkdir(parents=True, exist_ok=True)
+    failed = scenario.status.name.lower() == "failed"
 
     try:
+        logger.info("Scenario status: %s", scenario.status.name)
+        try:
+            screenshot_path = capture_screenshot(context.page, scenario.name)
+            if failed:
+                allure.attach.file(
+                    str(screenshot_path),
+                    name="Failure screenshot",
+                    attachment_type=AttachmentType.PNG,
+                )
+        except Exception:
+            logger.exception("Unable to capture/attach screenshot")
 
-        logger.info(
-            f"Scenario status: {scenario.status.name}"
-        )
-
-        # Capture screenshot for every scenario
-        logger.info(
-            "Capturing scenario screenshot"
-        )
-
-        capture_screenshot(
-            context.page,
-            scenario.name
-        )
-
-        # Stop Playwright trace
-        logger.info(
-            "Stopping Playwright trace"
-        )
-
-        trace_name = (
-            scenario.name
-            .replace(" ", "_")
-            .replace("/", "_")
-            .replace("\\", "_")
-        )
-
-        context.browser_context.tracing.stop(
-            path=f"reports/traces/{trace_name}.zip"
-        )
-
-        logger.info(
-            f"Trace saved: {trace_name}.zip"
-        )
-
+        try:
+            trace_path = trace_dir / f"{safe_name}_{unique_id}.zip"
+            context.browser_context.tracing.stop(path=str(trace_path))
+            if failed:
+                allure.attach.file(
+                    str(trace_path),
+                    name="Playwright trace",
+                    attachment_type=AttachmentType.ZIP,
+                )
+        except Exception:
+            logger.exception("Unable to save/attach Playwright trace")
     finally:
+        try:
+            # Video files are finalized when the browser context closes.
+            video = context.page.video
+            context.browser_context.close()
+            if failed and video is not None:
+                try:
+                    video_path = video.path()
+                    allure.attach.file(
+                        video_path,
+                        name="Failure video",
+                        attachment_type=AttachmentType.WEBM,
+                    )
+                except Exception:
+                    logger.exception("Unable to attach Playwright video")
+        finally:
+            try:
+                context.browser.close()
+            finally:
+                context.playwright.stop()
 
-        logger.info(
-            "Closing browser"
-        )
 
-        context.browser.close()
+def after_step(context, step):
+    """Record only explicit Then assertions as regression candidates."""
+    output = os.environ.get("CI_ASSERTIONS_FILE")
+    if not output or step.step_type != "then" or not isinstance(step.exception, AssertionError):
+        return
 
-        logger.info(
-            "Stopping Playwright"
-        )
-
-        context.playwright.stop()
+    scenario = context.scenario
+    failure = {
+        "feature": Path(scenario.feature.filename).as_posix(),
+        "scenario": scenario.name,
+        "line": scenario.line,
+        "step": step.name,
+        "step_line": step.line,
+    }
+    with Path(output).open("a", encoding="utf-8") as manifest:
+        manifest.write(json.dumps(failure) + "\n")
