@@ -65,24 +65,225 @@ jobs:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
           STATUS: ${{ job.status }}
           REPOSITORY: ${{ github.repository }}
-          BRANCH: ${{ github.ref_name }}
+          BRANCH: ${{ github.head_ref || github.ref_name }}
           WORKFLOW: ${{ github.workflow }}
           RUN_NUMBER: ${{ github.run_number }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          TRIGGER: ${{ github.event_name }}
+          ACTOR: ${{ github.actor }}
+          COMMIT_SHA: ${{ github.sha }}
+          PYTHON_VERSION: '3.13'
+          BROWSER: 'Chromium'
+          OPERATING_SYSTEM: 'Ubuntu'
         run: |
-          if [ "$STATUS" = "success" ]; then
-            EMOJI="🟢"
-            MESSAGE="UI Automation Tests Passed"
-          else
-            EMOJI="🔴"
-            MESSAGE="UI Automation Tests Failed"
-          fi
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
 
-          payload=$(jq -n \
-            --arg text "$EMOJI $MESSAGE\nRepository: $REPOSITORY\nBranch: $BRANCH\nWorkflow: $WORKFLOW\nRun: #$RUN_NUMBER\nRun URL: $RUN_URL" \
-            '{text: $text}')
+          summary_file = Path("reports/junit/summary.json")
 
-          curl -X POST \
+          if summary_file.exists():
+              with summary_file.open(encoding="utf-8") as file:
+                  summary = json.load(file)
+          else:
+              summary = {
+                  "total": 0,
+                  "passed": 0,
+                  "failed": 0,
+                  "skipped": 0,
+                  "duration": "N/A",
+                  "failed_scenarios": []
+              }
+
+          status = os.environ["STATUS"]
+
+          if status == "success":
+              emoji = "🟢"
+              title = "UI Automation — PASSED"
+          else:
+              emoji = "🔴"
+              title = "UI Automation — FAILED"
+
+          failed_scenarios = summary.get("failed_scenarios", [])
+
+          blocks = [
+              {
+                  "type": "header",
+                  "text": {
+                      "type": "plain_text",
+                      "text": f"{emoji} {title}"
+                  }
+              },
+              {
+                  "type": "section",
+                  "text": {
+                      "type": "mrkdwn",
+                      "text": "*Test Execution Summary*"
+                  }
+              },
+              {
+                  "type": "section",
+                  "fields": [
+                      {
+                          "type": "mrkdwn",
+                          "text": f"*Total Scenarios*\n{summary['total']}"
+                      },
+                      {
+                          "type": "mrkdwn",
+                          "text": f"*Passed*\n{summary['passed']}"
+                      },
+                      {
+                          "type": "mrkdwn",
+                          "text": f"*Failed*\n{summary['failed']}"
+                      },
+                      {
+                          "type": "mrkdwn",
+                          "text": f"*Skipped*\n{summary['skipped']}"
+                      },
+                      {
+                          "type": "mrkdwn",
+                          "text": f"*Duration*\n{summary['duration']}"
+                      }
+                  ]
+              },
+              {
+                  "type": "divider"
+              }
+          ]
+
+          if failed_scenarios:
+              failed_text = "*Failed Scenarios*\n"
+
+              for scenario in failed_scenarios[:5]:
+                  failed_text += f"❌ {scenario}\n"
+
+              if len(failed_scenarios) > 5:
+                  remaining = len(failed_scenarios) - 5
+                  failed_text += f"_...and {remaining} more_"
+
+              blocks.append(
+                  {
+                      "type": "section",
+                      "text": {
+                          "type": "mrkdwn",
+                          "text": failed_text
+                      }
+                  }
+              )
+
+              blocks.append(
+                  {
+                      "type": "divider"
+                  }
+              )
+
+          blocks.extend(
+              [
+                  {
+                      "type": "section",
+                      "text": {
+                          "type": "mrkdwn",
+                          "text": "*Environment*"
+                      }
+                  },
+                  {
+                      "type": "section",
+                      "fields": [
+                          {
+                              "type": "mrkdwn",
+                              "text": f"*Repository*\n`{os.environ['REPOSITORY']}`"
+                          },
+                          {
+                              "type": "mrkdwn",
+                              "text": f"*Branch*\n`{os.environ['BRANCH']}`"
+                          },
+                          {
+                              "type": "mrkdwn",
+                              "text": f"*Browser*\n{os.environ['BROWSER']}"
+                          },
+                          {
+                              "type": "mrkdwn",
+                              "text": f"*Python*\n{os.environ['PYTHON_VERSION']}"
+                          },
+                          {
+                              "type": "mrkdwn",
+                              "text": f"*OS*\n{os.environ['OPERATING_SYSTEM']}"
+                          }
+                      ]
+                  },
+                  {
+                      "type": "divider"
+                  },
+                  {
+                      "type": "section",
+                      "text": {
+                          "type": "mrkdwn",
+                          "text": "*Pipeline*"
+                      }
+                  },
+                  {
+                      "type": "section",
+                      "fields": [
+                          {
+                              "type": "mrkdwn",
+                              "text": f"*Workflow*\n`{os.environ['WORKFLOW']}`"
+                          },
+                          {
+                              "type": "mrkdwn",
+                              "text": f"*Run*\n#{os.environ['RUN_NUMBER']}"
+                          },
+                          {
+                              "type": "mrkdwn",
+                              "text": f"*Trigger*\n`{os.environ['TRIGGER']}`"
+                          },
+                          {
+                              "type": "mrkdwn",
+                              "text": f"*Actor*\n`{os.environ['ACTOR']}`"
+                          }
+                      ]
+                  },
+                  {
+                      "type": "context",
+                      "elements": [
+                          {
+                              "type": "mrkdwn",
+                              "text": f"Commit: `{os.environ['COMMIT_SHA'][:7]}`"
+                          }
+                      ]
+                  },
+                  {
+                      "type": "actions",
+                      "elements": [
+                          {
+                              "type": "button",
+                              "text": {
+                                  "type": "plain_text",
+                                  "text": "View Run & Artifacts"
+                              },
+                              "url": os.environ["RUN_URL"]
+                          }
+                      ]
+                  }
+              ]
+          )
+
+          payload = {
+              "text": f"{emoji} {title}",
+              "blocks": blocks
+          }
+
+          payload_file = Path("reports/junit/slack_payload.json")
+
+          with payload_file.open("w", encoding="utf-8") as file:
+              json.dump(payload, file, indent=2)
+
+          print("Slack notification payload generated successfully.")
+          print(json.dumps(payload, indent=2))
+          PY
+
+          curl --fail-with-body \
+            -X POST \
             -H "Content-Type: application/json" \
-            --data "$payload" \
+            --data @reports/junit/slack_payload.json \
             "$SLACK_WEBHOOK_URL"
